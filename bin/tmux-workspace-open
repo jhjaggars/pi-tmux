@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+#
+# tmux-workspace-open: fzf directory picker → create/reuse pi workspace
+#
+set -euo pipefail
+
+HOME_DIR="$HOME"
+
+# Discover project directories
+list_dirs() {
+  { fd -t d --max-depth 2 --min-depth 1 . "$HOME_DIR" 2>/dev/null \
+    || find "$HOME_DIR" -maxdepth 2 -mindepth 1 -type d 2>/dev/null; } \
+  | sed 's:/$::'
+}
+
+# Build lookup of directories that already have tmux sessions
+declare -A session_dirs
+while IFS=$'\t' read -r sname spath; do
+  resolved="${spath/#\~/$HOME_DIR}"
+  session_dirs["$resolved"]="$sname"
+done < <(tmux list-sessions -F '#{session_name}	#{session_path}' 2>/dev/null || true)
+
+# List directories, mark ones with existing sessions
+# Existing sessions first, then the rest
+picker_list=$(
+  list_dirs | sort -u | while IFS= read -r d; do
+    if [[ -n "${session_dirs[$d]+x}" ]]; then
+      printf '1\x1f● %s\n' "$d"
+    else
+      printf '0\x1f  %s\n' "$d"
+    fi
+  done | sort -t$'\x1f' -k1,1r -s | cut -d$'\x1f' -f2 
+) || exit 0
+
+dir=$( echo "$picker_list" | fzf --prompt='workspace> ' --layout=reverse --ansi \
+            --header='● = session exists' \
+            --preview 'dir=$(echo {} | sed "s/^[^ ]* *//"); ls -1 --color=always "$dir" 2>/dev/null | head -20' \
+     | sed 's/^[^ ]* *//' ) || exit 0
+
+[[ -z "$dir" ]] && exit 0
+
+# If session exists for this directory, switch to it
+if [[ -n "${session_dirs[$dir]+x}" ]]; then
+  sname="${session_dirs[$dir]}"
+  sid="$(tmux list-sessions -F '#{session_name}	#{session_id}' | awk -F'\t' -v n="$sname" '$1==n{print $2}')"
+  tmux switch-client -t "$sid"
+  exit 0
+fi
+
+# Pick a unique session name
+name="$(basename "$dir")"
+final_name="$name"
+suffix=0
+while tmux has-session -t "=$final_name" 2>/dev/null; do
+  suffix=$((suffix + 1))
+  final_name="${name}-${suffix}"
+done
+
+# Create new session with pi
+tmux new-session -d -s "$final_name" -c "$dir"
+tmux send-keys -t "$final_name" "cd $(printf '%q' "$dir") && pi --name $(printf '%q' "$final_name")" Enter
+tmux switch-client -t "$final_name"

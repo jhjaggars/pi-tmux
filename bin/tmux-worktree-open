@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+#
+# tmux-worktree-open: fzf branch picker → create/reuse worktree → open pi workspace
+#
+# Usage: tmux-worktree-open [git-repo-path]
+#   If no path given, uses the current tmux pane's working directory.
+#
+set -euo pipefail
+
+# Resolve the git repo root (works from worktrees too)
+repo_dir="${1:-$(tmux display-message -p '#{pane_current_path}')}"
+cd "$repo_dir"
+root="$(git rev-parse --show-toplevel)"
+# Use the common git dir to find the real repo name, not the worktree dir name.
+# git-common-dir always points to the main repo's .git, even from a worktree.
+git_common="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+repo_name="$(basename "$(dirname "$git_common")")"
+
+# Build a lookup of branches that already have worktrees
+declare -A wt_branches
+declare -A wt_paths
+while IFS= read -r line; do
+  if [[ "$line" =~ ^worktree\ (.*) ]]; then
+    current_path="${BASH_REMATCH[1]}"
+  elif [[ "$line" =~ ^branch\ refs/heads/(.*) ]]; then
+    branch="${BASH_REMATCH[1]}"
+    wt_branches["$branch"]=1
+    wt_paths["$branch"]="$current_path"
+  fi
+done < <(git -C "$root" worktree list --porcelain)
+
+# List local branches, mark ones with worktrees
+# Worktree branches first, then the rest
+branch=$(
+  {
+    git -C "$root" branch --format='%(refname:short)' | sort -u | while IFS= read -r b; do
+      if [[ -n "${wt_branches[$b]+x}" ]]; then
+        printf '1\x1f● %s\n' "$b"
+      else
+        printf '0\x1f  %s\n' "$b"
+      fi
+    done
+  } | sort -t$'\x1f' -k1,1r -s | cut -d$'\x1f' -f2 \
+    | fzf --prompt='branch> ' --layout=reverse --ansi \
+          --header='● = worktree exists' \
+    | sed 's/^[● ]*//'
+) || exit 0
+branch="${branch:-}"
+
+[[ -z "$branch" ]] && exit 0
+
+# Determine worktree path
+safe_branch="${branch//\//-}"
+wt_path="${HOME}/.worktrees/${repo_name}/${safe_branch}"
+
+# Create worktree if it doesn't exist
+if [[ -z "${wt_branches[$branch]+x}" ]]; then
+  # Check if branch exists locally or as a remote
+  if git -C "$root" rev-parse --verify "$branch" &>/dev/null || \
+     git -C "$root" rev-parse --verify "origin/$branch" &>/dev/null; then
+    git -C "$root" worktree add "$wt_path" "$branch"
+  else
+    git -C "$root" worktree add -b "$branch" "$wt_path" HEAD
+  fi
+else
+  wt_path="${wt_paths[$branch]}"
+fi
+
+# Session name: repo/branch
+session_name="${repo_name}/${safe_branch}"
+
+# If a tmux session already exists for this directory, switch to it
+existing_session=""
+while IFS=$'\t' read -r sname spath sid; do
+  resolved="$(cd "$spath" 2>/dev/null && pwd -P || echo "$spath")"
+  if [[ "$resolved" == "$wt_path" ]]; then
+    existing_session="$sid"
+    break
+  fi
+done < <(tmux list-sessions -F '#{session_name}	#{session_path}	#{session_id}' 2>/dev/null || true)
+
+if [[ -n "$existing_session" ]]; then
+  tmux switch-client -t "$existing_session"
+  exit 0
+fi
+
+# Deduplicate session name if needed
+final_name="$session_name"
+suffix=0
+while tmux has-session -t "=$final_name" 2>/dev/null; do
+  suffix=$((suffix + 1))
+  final_name="${session_name}-${suffix}"
+done
+
+# Create new session with pi
+tmux new-session -d -s "$final_name" -c "$wt_path" "cd $(printf '%q' "$wt_path") && pi --name $(printf '%q' "$final_name")"
+tmux switch-client -t "$final_name"
